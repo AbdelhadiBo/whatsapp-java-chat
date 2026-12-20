@@ -15,6 +15,7 @@ public final class AppTheme {
     public static final String BORDER = "#E9EDEF";
     public static final String INCOMING = "#FFFFFF";
     public static final String OUTGOING = "#D9FDD3";
+    public static final String RED = "#E53935";
 
     public static final String APP_BG = "-fx-background-color: " + BG + ";";
     public static final String CARD = "-fx-background-color: " + SURFACE + "; -fx-background-radius: 16;"

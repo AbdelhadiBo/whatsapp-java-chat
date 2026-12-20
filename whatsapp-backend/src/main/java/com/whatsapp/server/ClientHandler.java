@@ -79,9 +79,13 @@ public class ClientHandler implements Runnable {
                 case "list_notifications": handleListNotifications(req); break;
                 case "mark_notification_read": handleMarkNotificationRead(req); break;
                 case "mark_all_notifications_read": handleMarkAllNotificationsRead(); break;
+                case "call_start": handleCallStart(req); break;
+                case "call_accept": handleCallAccept(req); break;
+                case "call_reject": handleCallReject(req); break;
+                case "call_end": handleCallEnd(req); break;
                 default: sendRaw(ChatServer.error(action, "Action inconnue: " + action));
             }
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalArgumentException | IllegalStateException e) {
             sendRaw(ChatServer.error(action, e.getMessage()));
         } catch (Exception e) {
             e.printStackTrace();
@@ -339,6 +343,133 @@ public class ClientHandler implements Runnable {
         requireAuth("mark_all_notifications_read");
         int count = server.notifications().markAllRead(userId);
         sendRaw(ChatServer.ok("mark_all_notifications_read", mapOf("updated", count)));
+    }
+
+    // ------------------------------------------------------------------
+    // Audio calls. Signaling stays on this TCP connection; audio itself is
+    // sent directly between the two clients over UDP.
+    // ------------------------------------------------------------------
+
+    private void handleCallStart(Map<String, Object> req) throws Exception {
+        requireAuth("call_start");
+        int calleeId = resolveCallTarget(req);
+        if (calleeId == userId) {
+            throw new IllegalArgumentException("Vous ne pouvez pas vous appeler vous-meme");
+        }
+        if (!server.isOnline(calleeId)) {
+            throw new IllegalArgumentException("L'utilisateur appele est hors ligne");
+        }
+        String host = udpHost(req);
+        int port = udpPort(req);
+
+        CallRegistry.CallInfo call = server.calls().start(userId, calleeId, host, port);
+
+        Utilisateur caller = server.auth().getById(userId);
+        Utilisateur callee = server.auth().getById(calleeId);
+
+        Map<String, Object> ack = new LinkedHashMap<>();
+        ack.put("callId", call.getCallId());
+        ack.put("callerId", userId);
+        ack.put("calleeId", calleeId);
+        ack.put("callerPseudo", caller == null ? pseudo : caller.getPseudo());
+        ack.put("calleePseudo", callee == null ? null : callee.getPseudo());
+        ack.put("state", "ringing");
+        sendRaw(ChatServer.ok("call_start", ack));
+
+        Map<String, Object> incoming = new LinkedHashMap<>();
+        incoming.put("callId", call.getCallId());
+        incoming.put("callerId", userId);
+        incoming.put("callerPseudo", caller == null ? pseudo : caller.getPseudo());
+        incoming.put("udpHost", host);
+        incoming.put("udpPort", port);
+        server.sendToUser(calleeId, eventPayload("call_incoming", incoming));
+    }
+
+    private void handleCallAccept(Map<String, Object> req) throws Exception {
+        requireAuth("call_accept");
+        String callId = requiredCallId(req);
+        CallRegistry.CallInfo call = server.calls().accept(callId, userId, udpHost(req), udpPort(req));
+
+        Map<String, Object> ack = new LinkedHashMap<>();
+        ack.put("callId", callId);
+        ack.put("callerId", call.getCallerId());
+        ack.put("calleeId", call.getCalleeId());
+        ack.put("state", "active");
+        sendRaw(ChatServer.ok("call_accept", ack));
+
+        Map<String, Object> accepted = new LinkedHashMap<>();
+        accepted.put("callId", callId);
+        accepted.put("calleeId", userId);
+        accepted.put("udpHost", call.getCalleeHost());
+        accepted.put("udpPort", call.getCalleePort());
+        server.sendToUser(call.getCallerId(), eventPayload("call_accepted", accepted));
+    }
+
+    private void handleCallReject(Map<String, Object> req) throws Exception {
+        requireAuth("call_reject");
+        String callId = requiredCallId(req);
+        CallRegistry.CallInfo call = server.calls().reject(callId, userId);
+
+        sendRaw(ChatServer.ok("call_reject", mapOf("callId", callId, "state", "rejected")));
+
+        Map<String, Object> rejected = new LinkedHashMap<>();
+        rejected.put("callId", callId);
+        rejected.put("calleeId", userId);
+        server.sendToUser(call.getCallerId(), eventPayload("call_rejected", rejected));
+    }
+
+    private void handleCallEnd(Map<String, Object> req) throws Exception {
+        requireAuth("call_end");
+        String callId = requiredCallId(req);
+        CallRegistry.CallInfo call = server.calls().end(callId, userId);
+
+        sendRaw(ChatServer.ok("call_end", mapOf("callId", callId, "state", "ended")));
+
+        Map<String, Object> ended = new LinkedHashMap<>();
+        ended.put("callId", callId);
+        ended.put("byUserId", userId);
+        ended.put("reason", "ended");
+        server.sendToUser(call.otherParty(userId), eventPayload("call_ended", ended));
+    }
+
+    private int resolveCallTarget(Map<String, Object> req) throws Exception {
+        int id = intFrom(req, -1, "idUser", "calleeId", "targetUserId", "idUserContact");
+        if (id > 0) return id;
+        String phone = str(req.get("numeroTel"));
+        if (phone == null) phone = str(req.get("phone"));
+        if (phone != null && !phone.isBlank()) {
+            Utilisateur target = server.users().findByPhone(phone.trim());
+            if (target == null) {
+                throw new IllegalArgumentException("Utilisateur introuvable pour le numero: " + phone.trim());
+            }
+            return target.getIdUser();
+        }
+        throw new IllegalArgumentException("Destinataire de l'appel manquant");
+    }
+
+    private String requiredCallId(Map<String, Object> req) {
+        String callId = str(req.get("callId"));
+        if (callId == null || callId.isBlank()) {
+            throw new IllegalArgumentException("callId requis");
+        }
+        return callId;
+    }
+
+    /** Prefer the UDP host advertised by the client, fall back to the TCP peer address. */
+    private String udpHost(Map<String, Object> req) {
+        String host = str(req.get("udpHost"));
+        if (host == null || host.isBlank() || "0.0.0.0".equals(host) || "::".equals(host)) {
+            host = socket.getInetAddress().getHostAddress();
+        }
+        return host;
+    }
+
+    private int udpPort(Map<String, Object> req) {
+        int port = intFrom(req, -1, "udpPort", "port");
+        if (port < 1 || port > 65535) {
+            throw new IllegalArgumentException("Port UDP invalide");
+        }
+        return port;
     }
 
     private void requireAuth(String action) {

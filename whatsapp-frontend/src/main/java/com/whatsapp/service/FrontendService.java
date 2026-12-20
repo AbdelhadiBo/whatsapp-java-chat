@@ -189,5 +189,40 @@ public class FrontendService {
         req.put("contenu", contenu);
         return dataMap(request(req));
     }
+
+    // ---------------------------- Audio calls ----------------------------
+
+    public Map<String, Object> startCall(int targetUserId, String numeroTel, String udpHost, int udpPort) throws Exception {
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("action", "call_start");
+        if (targetUserId > 0) req.put("idUser", targetUserId);
+        if (numeroTel != null && !numeroTel.isBlank()) req.put("numeroTel", numeroTel.trim());
+        req.put("udpHost", udpHost);
+        req.put("udpPort", udpPort);
+        return dataMap(request(req));
+    }
+
+    public Map<String, Object> acceptCall(String callId, String udpHost, int udpPort) throws Exception {
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("action", "call_accept");
+        req.put("callId", callId);
+        req.put("udpHost", udpHost);
+        req.put("udpPort", udpPort);
+        return dataMap(request(req));
+    }
+
+    public Map<String, Object> rejectCall(String callId) throws Exception {
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("action", "call_reject");
+        req.put("callId", callId);
+        return dataMap(request(req));
+    }
+
+    public Map<String, Object> endCall(String callId) throws Exception {
+        Map<String, Object> req = new LinkedHashMap<>();
+        req.put("action", "call_end");
+        req.put("callId", callId);
+        return dataMap(request(req));
+    }
 }
 

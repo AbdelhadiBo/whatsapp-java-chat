@@ -1,12 +1,17 @@
 package com.whatsapp.view;
 
 import com.whatsapp.service.FrontendService;
+import com.whatsapp.session.Session;
 import com.whatsapp.util.JsonUtil;
+import javafx.application.Platform;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.control.*;
 import javafx.scene.layout.*;
+import javafx.scene.paint.Color;
+import javafx.scene.shape.Circle;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -19,6 +24,11 @@ public class ContactsView extends BorderPane {
     private final TextField searchField = new TextField();
     private final Label statusLabel = new Label();
 
+    // Cached data so presence events can update the UI without a full reload.
+    private List<Map<String, Object>> lastContacts = new ArrayList<>();
+    private List<Map<String, Object>> lastUsers = new ArrayList<>();
+    private boolean showingUsers = false;
+
     public ContactsView(Runnable onOpenChat) {
         this.onOpenChat = onOpenChat;
         setPadding(new Insets(16));
@@ -26,6 +36,7 @@ public class ContactsView extends BorderPane {
 
         setCenter(buildListCard());
         setRight(buildActionsCard());
+        wirePresenceEvents();
     }
 
     private VBox buildListCard() {
@@ -135,11 +146,15 @@ public class ContactsView extends BorderPane {
     }
 
     public void refresh() {
+        showingUsers = false;
         statusLabel.setText("Loading contacts...");
         UiUtil.runAsync(() -> {
             try { return service.listContacts(); }
             catch (Exception e) { throw new RuntimeException(e); }
-        }, this::renderContacts, err -> {
+        }, contacts -> {
+            lastContacts = contacts == null ? new ArrayList<>() : new ArrayList<>(contacts);
+            renderContacts(lastContacts);
+        }, err -> {
             statusLabel.setText("Could not load contacts: " + rootMessage(err));
             contactsList.getChildren().clear();
         });
@@ -147,21 +162,27 @@ public class ContactsView extends BorderPane {
 
     private void searchUsers() {
         String q = searchField.getText() == null ? "" : searchField.getText().trim();
+        showingUsers = true;
         statusLabel.setText(q.isEmpty() ? "Loading users..." : "Searching users...");
         UiUtil.runAsync(() -> {
             try { return service.listUsers(q); }
             catch (Exception e) { throw new RuntimeException(e); }
         }, users -> {
-            contactsList.getChildren().clear();
-            if (users == null || users.isEmpty()) {
-                statusLabel.setText("No users found.");
-                return;
-            }
-            statusLabel.setText("Found " + users.size() + " user(s). You can add one as a contact or open a chat.");
-            for (Map<String, Object> u : users) {
-                contactsList.getChildren().add(buildUserRow(u));
-            }
+            lastUsers = users == null ? new ArrayList<>() : new ArrayList<>(users);
+            renderUsers(lastUsers, q);
         }, err -> statusLabel.setText("Search failed: " + rootMessage(err)));
+    }
+
+    private void renderUsers(List<Map<String, Object>> users, String query) {
+        contactsList.getChildren().clear();
+        if (users == null || users.isEmpty()) {
+            statusLabel.setText("No users found.");
+            return;
+        }
+        statusLabel.setText("Found " + users.size() + " user(s). You can add one as a contact or open a chat.");
+        for (Map<String, Object> u : users) {
+            contactsList.getChildren().add(buildUserRow(u));
+        }
     }
 
     private void renderContacts(List<Map<String, Object>> contacts) {
@@ -185,9 +206,15 @@ public class ContactsView extends BorderPane {
         Label avatar = avatar(name, online);
         Label nameLbl = new Label(name + (blocked ? " (blocked)" : ""));
         nameLbl.setStyle("-fx-font-weight: bold; -fx-text-fill: " + AppTheme.TEXT + ";");
+        Circle onlineDot = new Circle(4.5, Color.web(online ? AppTheme.GREEN_LIGHT : "#B0B7BD"));
+        onlineDot.setVisible(true);
+        HBox nameRow = new HBox(6, nameLbl, onlineDot);
+        nameRow.setAlignment(Pos.CENTER_LEFT);
         Label phoneLbl = new Label(phone);
         phoneLbl.setStyle("-fx-text-fill: " + AppTheme.MUTED + "; -fx-font-size: 11px;");
-        VBox text = new VBox(2, nameLbl, phoneLbl, UiUtil.statusBadge(online));
+        Label statusLbl = new Label(online ? "Online" : "Offline");
+        statusLbl.setStyle("-fx-text-fill: " + (online ? "#128C7E" : AppTheme.MUTED) + "; -fx-font-size: 11px;");
+        VBox text = new VBox(2, nameRow, phoneLbl, statusLbl);
         HBox.setHgrow(text, Priority.ALWAYS);
 
         Button openChat = new Button("Open chat");
@@ -218,9 +245,14 @@ public class ContactsView extends BorderPane {
         Label avatar = avatar(name, online);
         Label nameLbl = new Label(name);
         nameLbl.setStyle("-fx-font-weight: bold; -fx-text-fill: " + AppTheme.TEXT + ";");
+        Circle onlineDot = new Circle(4.5, Color.web(online ? AppTheme.GREEN_LIGHT : "#B0B7BD"));
+        HBox nameRow = new HBox(6, nameLbl, onlineDot);
+        nameRow.setAlignment(Pos.CENTER_LEFT);
         Label phoneLbl = new Label(phone + (idUser > 0 ? "  (ID: " + idUser + ")" : ""));
         phoneLbl.setStyle("-fx-text-fill: " + AppTheme.MUTED + "; -fx-font-size: 11px;");
-        VBox text = new VBox(2, nameLbl, phoneLbl, UiUtil.statusBadge(online));
+        Label statusLbl = new Label(online ? "Online" : "Offline");
+        statusLbl.setStyle("-fx-text-fill: " + (online ? "#128C7E" : AppTheme.MUTED) + "; -fx-font-size: 11px;");
+        VBox text = new VBox(2, nameRow, phoneLbl, statusLbl);
         HBox.setHgrow(text, Priority.ALWAYS);
 
         Button addBtn = new Button("Add");
@@ -291,6 +323,50 @@ public class ContactsView extends BorderPane {
         a.setStyle("-fx-background-color: " + (online ? "#D1F4CC" : "#DDEDEA") + "; -fx-background-radius: 21;"
                 + " -fx-text-fill: " + AppTheme.GREEN_DARK + "; -fx-font-weight: bold;");
         return a;
+    }
+
+
+    private void wirePresenceEvents() {
+        // Real-time presence updates from backend (ChatServer.broadcastPresence -> "presence" event).
+        Session.get().client().addEventListener(msg -> {
+            String type = JsonUtil.getString(msg, "type");
+            String event = JsonUtil.getString(msg, "event");
+            if (!"event".equalsIgnoreCase(type) || !"presence".equalsIgnoreCase(event)) return;
+
+            int userId = JsonUtil.getInt(msg, "idUser", -1);
+            boolean online = JsonUtil.getBoolean(msg, "estEnLigne", false);
+            if (userId <= 0) return;
+
+            Platform.runLater(() -> {
+                boolean changed = applyPresence(lastContacts, userId, online);
+                changed = applyPresence(lastUsers, userId, online) || changed;
+                if (changed) {
+                    if (showingUsers) {
+                        String q = searchField.getText() == null ? "" : searchField.getText().trim();
+                        renderUsers(lastUsers, q);
+                    } else {
+                        renderContacts(lastContacts);
+                    }
+                }
+            });
+        });
+    }
+
+    private boolean applyPresence(List<Map<String, Object>> items, int userId, boolean online) {
+        boolean changed = false;
+        if (items == null) return false;
+        for (Map<String, Object> item : items) {
+            int id = JsonUtil.getInt(item, "idUserContact", JsonUtil.getInt(item, "idUser", -1));
+            if (id == userId) {
+                Object prev = item.get("estEnLigne");
+                boolean prevOnline = prev instanceof Boolean ? (Boolean) prev : "true".equalsIgnoreCase(String.valueOf(prev));
+                if (prevOnline != online || prev == null) {
+                    item.put("estEnLigne", online);
+                    changed = true;
+                }
+            }
+        }
+        return changed;
     }
 
     private VBox labeled(String label, Control field) {

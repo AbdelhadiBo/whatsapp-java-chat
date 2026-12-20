@@ -1,5 +1,6 @@
 package com.whatsapp.view;
 
+import com.whatsapp.call.CallManager;
 import com.whatsapp.service.FrontendService;
 import com.whatsapp.session.Session;
 import com.whatsapp.util.JsonUtil;
@@ -30,13 +31,18 @@ public class ChatView extends BorderPane {
     private final ScrollPane messagesScroll = new ScrollPane(messagesBox);
     private final TextField messageField = new TextField();
     private final Button sendButton = new Button("Send");
+    private final Button callButton = new Button("Call");
     private final VBox chatPane = new VBox();
 
     private List<Map<String, Object>> allConversations = new ArrayList<>();
     private final Map<Integer, Button> conversationButtons = new ConcurrentHashMap<>();
     private final Set<String> displayedMessageKeys = Collections.synchronizedSet(new HashSet<>());
+    private final Set<Integer> unreadConversationIds = ConcurrentHashMap.newKeySet();
     private volatile int activeConversationId = -1;
     private volatile String activeConversationTitle = "";
+    private volatile int activePeerId = -1;
+    private volatile String activePeerPhone = "";
+    private volatile String activePeerName = "";
 
     public ChatView() {
         setPadding(new Insets(16));
@@ -92,7 +98,15 @@ public class ChatView extends BorderPane {
         chatSubtitle.setStyle("-fx-font-size: 12px; -fx-text-fill: " + AppTheme.MUTED + ";");
         VBox titleBox = new VBox(2, chatTitle, chatSubtitle);
 
-        HBox header = new HBox(titleBox);
+        Region headerSpacer = new Region();
+        HBox.setHgrow(headerSpacer, Priority.ALWAYS);
+
+        callButton.setStyle(AppTheme.buttonSecondary());
+        callButton.setMinWidth(80);
+        callButton.setDisable(true);
+        callButton.setOnAction(e -> startAudioCall());
+
+        HBox header = new HBox(10, titleBox, headerSpacer, callButton);
         header.setAlignment(Pos.CENTER_LEFT);
         header.setPadding(new Insets(14, 16, 14, 16));
         header.setStyle("-fx-background-color: #F7F8FA; -fx-background-radius: 12 12 0 0; -fx-border-color: " + AppTheme.BORDER + "; -fx-border-width: 0 0 1 0;");
@@ -129,24 +143,45 @@ public class ChatView extends BorderPane {
         sendButton.setOnAction(e -> sendCurrentMessage());
         messageField.setOnAction(e -> sendCurrentMessage());
 
-        // Listen for real-time incoming messages
+        // Listen for real-time incoming messages and presence updates
         Session.get().client().addEventListener(msg -> {
             String type = JsonUtil.getString(msg, "type");
             String event = JsonUtil.getString(msg, "event");
-            if ("event".equalsIgnoreCase(type) && "new_message".equalsIgnoreCase(event)) {
+            if (!"event".equalsIgnoreCase(type)) return;
+
+            if ("new_message".equalsIgnoreCase(event)) {
                 Object dataObj = msg.get("data");
                 if (dataObj instanceof Map) {
                     @SuppressWarnings("unchecked")
                     Map<String, Object> data = (Map<String, Object>) dataObj;
                     int convId = JsonUtil.getInt(data, "idConversation", JsonUtil.getInt(data, "idConv", -1));
+                    int senderId = JsonUtil.getInt(data, "idUser", -1);
                     Platform.runLater(() -> {
-                        if (convId == activeConversationId && convId != -1) {
-                            appendMessageBubble(data, true);
+                        if (convId <= 0) {
+                            refreshConversationsOnly();
+                            return;
                         }
-                        // refresh list preview quietly
+                        if (convId == activeConversationId) {
+                            appendMessageBubble(data, true);
+                            unreadConversationIds.remove(convId);
+                        } else {
+                            // Mark as unread only for messages from other users.
+                            if (senderId != Session.get().getUserId()) {
+                                unreadConversationIds.add(convId);
+                            }
+                        }
+                        // refresh list preview quietly (and re-render unread indicator)
                         refreshConversationsOnly();
                     });
                 }
+            } else if ("presence".equalsIgnoreCase(event)) {
+                int userId = JsonUtil.getInt(msg, "idUser", -1);
+                boolean online = JsonUtil.getBoolean(msg, "estEnLigne", false);
+                if (userId <= 0) return;
+                Platform.runLater(() -> {
+                    boolean changed = applyPresenceToConversations(userId, online);
+                    if (changed) renderConversationList();
+                });
             }
         });
     }
@@ -167,6 +202,32 @@ public class ChatView extends BorderPane {
             emptyConversationLabel.setText("Could not load conversations: " + LoginControllerFriendly(err));
             renderConversationList();
         });
+    }
+
+    private boolean applyPresenceToConversations(int userId, boolean online) {
+        boolean changed = false;
+        for (Map<String, Object> c : allConversations) {
+            Object peerObj = c.get("peer");
+            if (!(peerObj instanceof Map)) continue;
+            @SuppressWarnings("unchecked")
+            Map<String, Object> peer = (Map<String, Object>) peerObj;
+            int peerId = JsonUtil.getInt(peer, "idUser", -1);
+            if (peerId == userId) {
+                Object prev = peer.get("estEnLigne");
+                boolean prevOnline = prev instanceof Boolean ? (Boolean) prev : "true".equalsIgnoreCase(String.valueOf(prev));
+                if (prevOnline != online || prev == null) {
+                    peer.put("estEnLigne", online);
+                    changed = true;
+                }
+                // Update subtitle if this private conversation is currently open.
+                if (activeConversationId == JsonUtil.getInt(c, "idConversation", JsonUtil.getInt(c, "idConv", -2))) {
+                    String statut = JsonUtil.getString(peer, "statut");
+                    String presenceText = online ? "Online" : "Offline";
+                    chatSubtitle.setText((statut == null || statut.isBlank()) ? presenceText : (presenceText + " \u2022 " + statut));
+                }
+            }
+        }
+        return changed;
     }
 
     private String LoginControllerFriendly(Throwable err) {
@@ -221,11 +282,34 @@ public class ChatView extends BorderPane {
         Label typeBadge = new Label("GROUPE".equalsIgnoreCase(type) ? "Group" : "Chat");
         typeBadge.setStyle("-fx-text-fill: " + AppTheme.MUTED + "; -fx-font-size: 10px;");
 
-        VBox text = new VBox(3, name, sub);
+        boolean online = false;
+        if (!"GROUPE".equalsIgnoreCase(type)) {
+            Object peerObj = c.get("peer");
+            if (peerObj instanceof Map) {
+                @SuppressWarnings("unchecked")
+                Map<String, Object> peer = (Map<String, Object>) peerObj;
+                online = JsonUtil.getBoolean(peer, "estEnLigne", false);
+            }
+        }
+        javafx.scene.shape.Circle onlineDot = new javafx.scene.shape.Circle(4.5, javafx.scene.paint.Color.web(online ? AppTheme.GREEN_LIGHT : "#B0B7BD"));
+        onlineDot.setVisible(!"GROUPE".equalsIgnoreCase(type));
+        onlineDot.setManaged(onlineDot.isVisible());
+
+        javafx.scene.shape.Circle unreadDot = new javafx.scene.shape.Circle(5, javafx.scene.paint.Color.web(AppTheme.RED));
+        boolean unread = unreadConversationIds.contains(idConv) && idConv != activeConversationId;
+        unreadDot.setVisible(unread);
+        unreadDot.setManaged(unread);
+        HBox nameRow = new HBox(6, name);
+        if (!"GROUPE".equalsIgnoreCase(type)) nameRow.getChildren().add(onlineDot);
+        nameRow.getChildren().add(unreadDot);
+        nameRow.setAlignment(Pos.CENTER_LEFT);
+
+        VBox text = new VBox(3, nameRow, sub);
         HBox.setHgrow(text, Priority.ALWAYS);
 
         VBox right = new VBox(typeBadge);
         right.setAlignment(Pos.TOP_RIGHT);
+        right.setMinWidth(34);
 
         HBox row = new HBox(10, avatar, text, right);
         row.setAlignment(Pos.CENTER_LEFT);
@@ -248,17 +332,31 @@ public class ChatView extends BorderPane {
         activeConversationTitle = conversationTitle(c);
         chatTitle.setText(activeConversationTitle);
         String type = JsonUtil.getString(c, "type");
-        if ("GROUPE".equalsIgnoreCase(type)) {
+        boolean group = "GROUPE".equalsIgnoreCase(type);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> peer = (c.get("peer") instanceof Map) ? (Map<String, Object>) c.get("peer") : Collections.emptyMap();
+
+        activePeerId = group ? -1 : JsonUtil.getInt(peer, "idUser", -1);
+        activePeerPhone = group ? "" : UiUtil.safe(JsonUtil.getString(peer, "numeroTel"));
+        String peerPseudo = JsonUtil.getString(peer, "pseudo");
+        activePeerName = (peerPseudo == null || peerPseudo.isBlank()) ? activeConversationTitle : peerPseudo;
+        callButton.setDisable(group || (activePeerId <= 0 && activePeerPhone.isBlank()));
+
+        if (group) {
             chatSubtitle.setText("Group conversation");
         } else {
-            @SuppressWarnings("unchecked")
-            Map<String, Object> peer = (c.get("peer") instanceof Map) ? (Map<String, Object>) c.get("peer") : Collections.emptyMap();
             String statut = JsonUtil.getString(peer, "statut");
-            chatSubtitle.setText((statut == null || statut.isBlank()) ? "Private conversation" : statut);
+            boolean online = JsonUtil.getBoolean(peer, "estEnLigne", false);
+            String presenceText = online ? "Online" : "Offline";
+            chatSubtitle.setText((statut == null || statut.isBlank()) ? presenceText : (presenceText + " \u2022 " + statut));
         }
         messageField.setDisable(false);
         sendButton.setDisable(false);
         displayedMessageKeys.clear();
+        // Opening/reading the conversation clears its unread indicator.
+        if (activeConversationId > 0) {
+            unreadConversationIds.remove(activeConversationId);
+        }
         renderConversationList();
         loadMessages();
     }
@@ -303,7 +401,7 @@ public class ChatView extends BorderPane {
 
         String time = formatTime(JsonUtil.getString(m, "dateEnvoi"));
         String sender = mine ? "You" : UiUtil.safe(JsonUtil.getString(m, "senderPseudo"));
-        Label meta = new Label((mine ? "" : sender + " · ") + time);
+        Label meta = new Label((mine ? "" : sender + " \u00B7 ") + time);
         meta.setStyle("-fx-text-fill: " + AppTheme.MUTED + "; -fx-font-size: 10px;");
 
         VBox bubble = new VBox(4, msgLabel, meta);
@@ -360,6 +458,11 @@ public class ChatView extends BorderPane {
             }
             UiUtil.error("Send message", "Could not send message: " + LoginControllerFriendly(err));
         });
+    }
+
+    private void startAudioCall() {
+        if (activeConversationId <= 0) return;
+        CallManager.get().startCall(activePeerId, activePeerPhone, activePeerName);
     }
 
     private String conversationTitle(Map<String, Object> c) {

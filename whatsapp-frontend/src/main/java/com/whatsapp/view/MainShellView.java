@@ -1,5 +1,6 @@
 package com.whatsapp.view;
 
+import com.whatsapp.call.CallManager;
 import com.whatsapp.session.Session;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
@@ -11,6 +12,7 @@ import javafx.scene.layout.*;
 public class MainShellView extends BorderPane {
 
     private final StackPane contentArea = new StackPane();
+    private final CallView callView = new CallView();
     private final Label headerTitle = new Label("Chats");
 
     private final Button chatsBtn = navButton("Chats");
@@ -32,6 +34,7 @@ public class MainShellView extends BorderPane {
         setLeft(buildSidebar());
         setTop(buildTopBar());
         setCenter(buildContent());
+        CallManager.get().bind(callView);
 
         showChats();
     }
@@ -98,7 +101,9 @@ public class MainShellView extends BorderPane {
     private StackPane buildContent() {
         contentArea.setPadding(new Insets(0));
         contentArea.setStyle("-fx-background-color: " + AppTheme.BG + ";");
-        return contentArea;
+        StackPane root = new StackPane(contentArea, callView);
+        root.setAlignment(Pos.CENTER);
+        return root;
     }
 
     private Button navButton(String text) {

@@ -7,12 +7,14 @@ import com.whatsapp.util.JsonUtil;
 import java.io.IOException;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class ChatServer {
     private final int port;
     private final ConcurrentHashMap<Integer, ClientHandler> onlineClients = new ConcurrentHashMap<>();
+    private final CallRegistry callRegistry = new CallRegistry();
     private volatile boolean running = false;
     private ServerSocket serverSocket;
 
@@ -64,6 +66,14 @@ public class ChatServer {
     public void unregisterClient(int userId, ClientHandler handler) {
         ClientHandler current = onlineClients.get(userId);
         if (current == handler) {
+            // Tell the other side about any call that cannot survive this disconnect.
+            for (CallRegistry.EndedCall ended : callRegistry.endAllForUser(userId)) {
+                Map<String, Object> data = new LinkedHashMap<>();
+                data.put("callId", ended.getCall().getCallId());
+                data.put("byUserId", userId);
+                data.put("reason", ended.getReason());
+                sendToUser(ended.getOtherUserId(), eventPayload("call_ended", data));
+            }
             onlineClients.remove(userId);
             try { authService.logout(userId); } catch (Exception ignored) {}
             broadcastPresence(userId, false);
@@ -126,4 +136,15 @@ public class ChatServer {
         m.put("data", data);
         return JsonUtil.toJson(m);
     }
+
+    /** Map form of {@link #event(String, Object)} for routed socket sends. */
+    public static Map<String, Object> eventPayload(String name, Object data) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("type", "event");
+        m.put("event", name);
+        m.put("data", data);
+        return m;
+    }
+
+    public CallRegistry calls() { return callRegistry; }
 }
