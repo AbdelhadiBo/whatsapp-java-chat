@@ -1,0 +1,22 @@
+# Maven
+**/target/
+
+# Java
+*.class
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Environment and credentials
+.env
+*.properties
+config.json
+
+# Logs
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
