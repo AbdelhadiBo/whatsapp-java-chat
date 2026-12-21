@@ -190,24 +190,40 @@ public class FrontendService {
         return dataMap(request(req));
     }
 
-    // ---------------------------- Audio calls ----------------------------
+    // ---------------------------- Audio/video calls ----------------------------
 
     public Map<String, Object> startCall(int targetUserId, String numeroTel, String udpHost, int udpPort) throws Exception {
+        return startCall(targetUserId, numeroTel, udpHost, udpPort, -1, false);
+    }
+
+    public Map<String, Object> startCall(int targetUserId, String numeroTel,
+                                         String udpHost, int audioUdpPort, int videoUdpPort,
+                                         boolean video) throws Exception {
         Map<String, Object> req = new LinkedHashMap<>();
         req.put("action", "call_start");
         if (targetUserId > 0) req.put("idUser", targetUserId);
         if (numeroTel != null && !numeroTel.isBlank()) req.put("numeroTel", numeroTel.trim());
         req.put("udpHost", udpHost);
-        req.put("udpPort", udpPort);
+        req.put("udpPort", audioUdpPort);      // audio port (backward compat name)
+        req.put("audioUdpPort", audioUdpPort);
+        req.put("video", video);
+        if (video) req.put("videoUdpPort", videoUdpPort);
         return dataMap(request(req));
     }
 
     public Map<String, Object> acceptCall(String callId, String udpHost, int udpPort) throws Exception {
+        return acceptCall(callId, udpHost, udpPort, -1, false);
+    }
+
+    public Map<String, Object> acceptCall(String callId, String udpHost, int audioUdpPort,
+                                          int videoUdpPort, boolean video) throws Exception {
         Map<String, Object> req = new LinkedHashMap<>();
         req.put("action", "call_accept");
         req.put("callId", callId);
         req.put("udpHost", udpHost);
-        req.put("udpPort", udpPort);
+        req.put("udpPort", audioUdpPort);
+        req.put("audioUdpPort", audioUdpPort);
+        if (video) req.put("videoUdpPort", videoUdpPort);
         return dataMap(request(req));
     }
 
@@ -225,4 +241,3 @@ public class FrontendService {
         return dataMap(request(req));
     }
 }
-

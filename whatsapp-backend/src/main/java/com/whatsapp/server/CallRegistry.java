@@ -7,60 +7,70 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * In-memory state for 1:1 audio calls.
+ * In-memory state for 1:1 audio/video calls.
  *
- * <p>The TCP connection is used only for signaling (start / accept / reject /
- * end). The actual audio travels directly between the two clients over UDP,
- * so the registry only stores who is calling whom and the UDP endpoint each
- * side advertised.</p>
+ * <p>TCP is used only for signaling. Audio and video media travel directly
+ * between the two clients over UDP (separate ports), so the registry stores
+ * who is calling whom and the UDP endpoints each side advertised.</p>
  */
 public class CallRegistry {
 
     public enum State { RINGING, ACTIVE }
 
-    /** A single call. All mutators are guarded by the registry monitor. */
     public static final class CallInfo {
         private final String callId;
         private final int callerId;
         private final int calleeId;
+        private final boolean video;
         private volatile State state;
         private volatile String callerHost;
-        private volatile int callerPort;
+        private volatile int callerAudioPort;
+        private volatile int callerVideoPort;
         private volatile String calleeHost;
-        private volatile int calleePort;
+        private volatile int calleeAudioPort;
+        private volatile int calleeVideoPort;
 
-        private CallInfo(String callId, int callerId, int calleeId,
-                         String callerHost, int callerPort) {
+        private CallInfo(String callId, int callerId, int calleeId, boolean video,
+                         String callerHost, int callerAudioPort, int callerVideoPort) {
             this.callId = callId;
             this.callerId = callerId;
             this.calleeId = calleeId;
+            this.video = video;
             this.state = State.RINGING;
             this.callerHost = callerHost;
-            this.callerPort = callerPort;
+            this.callerAudioPort = callerAudioPort;
+            this.callerVideoPort = callerVideoPort;
         }
 
         public String getCallId() { return callId; }
         public int getCallerId() { return callerId; }
         public int getCalleeId() { return calleeId; }
+        public boolean isVideo() { return video; }
         public State getState() { return state; }
         public String getCallerHost() { return callerHost; }
-        public int getCallerPort() { return callerPort; }
+        public int getCallerAudioPort() { return callerAudioPort; }
+        public int getCallerVideoPort() { return callerVideoPort; }
         public String getCalleeHost() { return calleeHost; }
-        public int getCalleePort() { return calleePort; }
+        public int getCalleeAudioPort() { return calleeAudioPort; }
+        public int getCalleeVideoPort() { return calleeVideoPort; }
+
+        // Backward-compatible aliases for the existing audio-only UI.
+        public int getCallerPort() { return callerAudioPort; }
+        public int getCalleePort() { return calleeAudioPort; }
 
         public boolean involves(int userId) { return callerId == userId || calleeId == userId; }
         public int otherParty(int userId) { return callerId == userId ? calleeId : callerId; }
 
-        private void accept(String host, int port) {
+        private void accept(String host, int audioPort, int videoPort) {
             this.calleeHost = host;
-            this.calleePort = port;
+            this.calleeAudioPort = audioPort;
+            this.calleeVideoPort = videoPort;
             this.state = State.ACTIVE;
         }
 
         private void finish() { this.state = null; }
     }
 
-    /** Result of cleaning up calls when a user disconnects. */
     public static final class EndedCall {
         private final CallInfo call;
         private final int otherUserId;
@@ -79,19 +89,15 @@ public class CallRegistry {
 
     private final Map<String, CallInfo> calls = new ConcurrentHashMap<>();
 
-    /**
-     * Creates a ringing call. Throws if either party already has a call in
-     * progress (ringing or active).
-     */
-    public synchronized CallInfo start(int callerId, int calleeId,
-                                       String callerHost, int callerPort) {
+    public synchronized CallInfo start(int callerId, int calleeId, boolean video,
+                                       String callerHost, int callerAudioPort, int callerVideoPort) {
         for (CallInfo existing : calls.values()) {
             if (existing.involves(callerId) || existing.involves(calleeId)) {
                 throw new IllegalStateException("Un des utilisateurs est deja en appel");
             }
         }
         String callId = UUID.randomUUID().toString();
-        CallInfo call = new CallInfo(callId, callerId, calleeId, callerHost, callerPort);
+        CallInfo call = new CallInfo(callId, callerId, calleeId, video, callerHost, callerAudioPort, callerVideoPort);
         calls.put(callId, call);
         return call;
     }
@@ -100,7 +106,6 @@ public class CallRegistry {
         return callId == null ? null : calls.get(callId);
     }
 
-    /** Returns the current call for a user, if any. */
     public synchronized CallInfo findForUser(int userId) {
         for (CallInfo call : calls.values()) {
             if (call.involves(userId)) return call;
@@ -108,9 +113,8 @@ public class CallRegistry {
         return null;
     }
 
-    /** Marks a ringing call as active. Only the callee may do this. */
     public synchronized CallInfo accept(String callId, int calleeId,
-                                         String calleeHost, int calleePort) {
+                                        String calleeHost, int calleeAudioPort, int calleeVideoPort) {
         CallInfo call = require(callId);
         if (call.getState() != State.RINGING) {
             throw new IllegalStateException("L'appel n'est plus en attente");
@@ -118,11 +122,10 @@ public class CallRegistry {
         if (call.getCalleeId() != calleeId) {
             throw new IllegalArgumentException("Vous n'etes pas le destinataire de cet appel");
         }
-        call.accept(calleeHost, calleePort);
+        call.accept(calleeHost, calleeAudioPort, calleeVideoPort);
         return call;
     }
 
-    /** Removes a ringing call. Only the callee may reject it. */
     public synchronized CallInfo reject(String callId, int calleeId) {
         CallInfo call = require(callId);
         if (call.getState() != State.RINGING) {
@@ -136,7 +139,6 @@ public class CallRegistry {
         return call;
     }
 
-    /** Ends a ringing or active call. Either party may do this. */
     public synchronized CallInfo end(String callId, int userId) {
         CallInfo call = require(callId);
         if (!call.involves(userId)) {
@@ -147,10 +149,6 @@ public class CallRegistry {
         return call;
     }
 
-    /**
-     * Ends every call involving a user (used on disconnect / logout).
-     * The caller is told which peers must receive a call_ended event.
-     */
     public synchronized List<EndedCall> endAllForUser(int userId) {
         List<EndedCall> ended = new ArrayList<>();
         for (CallInfo call : new ArrayList<>(calls.values())) {

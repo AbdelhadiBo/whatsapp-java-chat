@@ -4,6 +4,7 @@ import com.whatsapp.service.FrontendService;
 import com.whatsapp.session.Session;
 import com.whatsapp.util.JsonUtil;
 import javafx.application.Platform;
+import javafx.scene.image.Image;
 
 import java.util.Collections;
 import java.util.Map;
@@ -12,11 +13,10 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Owns the signaling state of one 1:1 audio call and drives the UI/audio.
+ * Owns signaling/UI state for one 1:1 audio or video call.
  *
- * <p>Signaling events arrive on the TCP reader thread and are marshalled to
- * the JavaFX thread. Call requests are sent asynchronously so the UI never
- * blocks while waiting for the server.</p>
+ * <p>Signaling is TCP JSON via the existing backend. Audio and video media are
+ * sent directly over UDP.</p>
  */
 public final class CallManager {
 
@@ -24,6 +24,10 @@ public final class CallManager {
 
     private final FrontendService service = new FrontendService();
     private final AudioCallManager audio = new AudioCallManager(this::onAudioFailure);
+    private final VideoCallManager video = new VideoCallManager(
+            this::onLocalVideoFrame,
+            this::onRemoteVideoFrame,
+            this::onVideoFailure);
     private final AtomicBoolean cancelRequested = new AtomicBoolean(false);
 
     private volatile CallUi ui;
@@ -32,13 +36,16 @@ public final class CallManager {
     private volatile String peerPhone;
     private volatile String peerName = "";
     private volatile String remoteHost;
-    private volatile int remotePort = -1;
+    private volatile int remoteAudioPort = -1;
+    private volatile int remoteVideoPort = -1;
     private volatile boolean outgoing;
     private volatile boolean muted;
+    private volatile boolean videoEnabled; // call type
+    private volatile boolean cameraEnabled = true;
 
     private CallManager() {
         Session.get().client().addEventListener(this::onServerEvent);
-        Session.get().client().addDisconnectListener(() -> resetAfterCall());
+        Session.get().client().addDisconnectListener(this::resetAfterCall);
     }
 
     public static CallManager get() { return INSTANCE; }
@@ -48,14 +55,34 @@ public final class CallManager {
         this.ui = view;
         if (view == null || callId == null) return;
         runOnUi(() -> {
-            if (audio.isRunning()) view.showActive(peerName, muted);
-            else if (outgoing) view.showOutgoing(peerName);
-            else view.showIncoming(peerName);
+            CallUi v = ui;
+            if (v == null) return;
+            if (audio.isRunning() || video.isRunning()) {
+                v.showActive(peerName, videoEnabled, muted, cameraEnabled);
+            } else if (outgoing) {
+                v.showOutgoing(peerName, videoEnabled);
+            } else {
+                v.showIncoming(peerName, videoEnabled);
+            }
         });
     }
 
-    /** Starts an outgoing call. Either a user id or a phone number is required. */
+    public void startAudioCall(int targetUserId, String targetPhone, String displayName) {
+        startCallInternal(targetUserId, targetPhone, displayName, false);
+    }
+
+    public void startVideoCall(int targetUserId, String targetPhone, String displayName) {
+        startCallInternal(targetUserId, targetPhone, displayName, true);
+    }
+
+    /**
+     * Backward-compatible audio start used by existing code paths.
+     */
     public void startCall(int targetUserId, String targetPhone, String displayName) {
+        startAudioCall(targetUserId, targetPhone, displayName);
+    }
+
+    private void startCallInternal(int targetUserId, String targetPhone, String displayName, boolean videoCall) {
         if (callId != null) {
             showError("Un appel est deja en cours");
             return;
@@ -66,13 +93,17 @@ public final class CallManager {
         }
         try {
             audio.prepare();
+            if (videoCall) video.prepare();
         } catch (Exception e) {
-            showError("Microphone/UDP indisponible: " + friendly(e));
+            audio.stop();
+            video.stop();
+            showError((videoCall ? "Camera/Micro/UDP indisponible: " : "Microphone/UDP indisponible: ") + friendly(e));
             return;
         }
 
         final String host = audio.localHost();
-        final int port = audio.localPort();
+        final int audioPort = audio.localPort();
+        final int videoPort = videoCall ? video.localPort() : -1;
         final int targetId = targetUserId;
         final String phone = targetPhone;
         final String name = displayName == null || displayName.isBlank()
@@ -81,7 +112,7 @@ public final class CallManager {
 
         CompletableFuture.runAsync(() -> {
             try {
-                Map<String, Object> data = service.startCall(targetId, phone, host, port);
+                Map<String, Object> data = service.startCall(targetId, phone, host, audioPort, videoPort, videoCall);
                 String newCallId = JsonUtil.getString(data, "callId");
                 if (newCallId == null || newCallId.isBlank()) {
                     throw new IllegalStateException("Reponse d'appel invalide");
@@ -89,6 +120,7 @@ public final class CallManager {
                 if (cancelRequested.get()) {
                     try { service.endCall(newCallId); } catch (Exception ignored) {}
                     audio.stop();
+                    video.stop();
                     return;
                 }
                 callId = newCallId;
@@ -97,12 +129,18 @@ public final class CallManager {
                 peerName = name;
                 outgoing = true;
                 muted = false;
+                videoEnabled = videoCall;
+                cameraEnabled = true;
+                remoteHost = null;
+                remoteAudioPort = -1;
+                remoteVideoPort = -1;
                 runOnUi(() -> {
-                    CallUi view = ui;
-                    if (view != null) view.showOutgoing(peerName);
+                    CallUi v = ui;
+                    if (v != null) v.showOutgoing(peerName, videoEnabled);
                 });
             } catch (Exception e) {
                 audio.stop();
+                video.stop();
                 showError("Appel impossible: " + friendly(e));
             }
         });
@@ -111,26 +149,31 @@ public final class CallManager {
     /** Accepts the currently incoming call. */
     public void accept() {
         final String id = callId;
-        if (id == null || outgoing || audio.isRunning()) return;
+        if (id == null || outgoing || audio.isRunning() || video.isRunning()) return;
+        final boolean wantsVideo = videoEnabled;
         try {
             audio.prepare();
+            if (wantsVideo) video.prepare();
         } catch (Exception e) {
-            showError("Microphone/UDP indisponible: " + friendly(e));
+            audio.stop();
+            video.stop();
+            showError("Peripherique/UDP indisponible: " + friendly(e));
             return;
         }
         final String host = audio.localHost();
-        final int port = audio.localPort();
+        final int audioPort = audio.localPort();
+        final int videoPort = wantsVideo ? video.localPort() : -1;
+        final String hostSnapshot = remoteHost;
+        final int remoteAudio = remoteAudioPort;
+        final int remoteVideo = remoteVideoPort;
 
         CompletableFuture.runAsync(() -> {
             try {
-                service.acceptCall(id, host, port);
-                // The caller's endpoint came with call_incoming.
-                if (remoteHost != null && remotePort > 0) {
-                    audio.start(remoteHost, remotePort);
-                }
+                service.acceptCall(id, host, audioPort, videoPort, wantsVideo);
+                startMedia(hostSnapshot, remoteAudio, remoteVideo, wantsVideo);
                 runOnUi(() -> {
-                    CallUi view = ui;
-                    if (view != null) view.showActive(peerName, muted);
+                    CallUi v = ui;
+                    if (v != null) v.showActive(peerName, wantsVideo, muted, cameraEnabled);
                 });
             } catch (Exception e) {
                 resetAfterCall();
@@ -139,7 +182,6 @@ public final class CallManager {
         });
     }
 
-    /** Rejects an incoming call. */
     public void reject() {
         final String id = callId;
         if (id == null || outgoing) return;
@@ -149,7 +191,6 @@ public final class CallManager {
         resetAfterCall();
     }
 
-    /** Cancels an outgoing call (ringing or active). */
     public void cancelOutgoing() {
         if (callId == null) {
             cancelRequested.set(true);
@@ -159,7 +200,6 @@ public final class CallManager {
         end();
     }
 
-    /** Ends an active call (or an outgoing ring). */
     public void end() {
         final String id = callId;
         if (id != null) {
@@ -171,13 +211,31 @@ public final class CallManager {
     }
 
     public void toggleMute() {
-        if (!audio.isRunning()) return;
+        // Mute toggles microphone capture/transmission only (remote audio keeps playing).
+        if (callId == null) return;
         muted = !muted;
         audio.setMuted(muted);
-        final boolean current = muted;
+        final boolean currentMuted = muted;
+        final boolean currentCamera = cameraEnabled;
+        final boolean currentVideo = videoEnabled;
+        final boolean active = audio.isRunning() || video.isRunning();
         runOnUi(() -> {
-            CallUi view = ui;
-            if (view != null) view.showActive(peerName, current);
+            CallUi v = ui;
+            if (v == null) return;
+            if (active) v.showActive(peerName, currentVideo, currentMuted, currentCamera);
+        });
+    }
+
+    public void toggleCamera() {
+        // Camera toggles local capture/transmission only (remote video keeps rendering).
+        if (!videoEnabled || callId == null) return;
+        cameraEnabled = !cameraEnabled;
+        video.setCameraEnabled(cameraEnabled);
+        final boolean currentMuted = muted;
+        final boolean currentCamera = cameraEnabled;
+        runOnUi(() -> {
+            CallUi v = ui;
+            if (v != null) v.showActive(peerName, true, currentMuted, currentCamera);
         });
     }
 
@@ -203,7 +261,6 @@ public final class CallManager {
         String incomingId = JsonUtil.getString(data, "callId");
         if (incomingId == null || incomingId.isBlank()) return;
         if (callId != null) {
-            // Busy: automatically decline the second call, keep the current one.
             CompletableFuture.runAsync(() -> {
                 try { service.rejectCall(incomingId); } catch (Exception ignored) {}
             });
@@ -212,31 +269,56 @@ public final class CallManager {
         callId = incomingId;
         peerId = JsonUtil.getInt(data, "callerId", -1);
         remoteHost = JsonUtil.getString(data, "udpHost");
-        remotePort = JsonUtil.getInt(data, "udpPort", -1);
+        remoteAudioPort = firstInt(data, -1, "audioUdpPort", "udpPort");
+        remoteVideoPort = JsonUtil.getInt(data, "videoUdpPort", -1);
+        videoEnabled = JsonUtil.getBoolean(data, "video", remoteVideoPort > 0);
         String pseudo = JsonUtil.getString(data, "callerPseudo");
         peerName = (pseudo == null || pseudo.isBlank()) ? ("Utilisateur " + peerId) : pseudo;
         outgoing = false;
         muted = false;
+        cameraEnabled = true;
+        if (videoEnabled) {
+            // Warm up camera asynchronously while the user decides to accept/reject.
+            try { video.warmupCameraAsync(); } catch (Exception ignored) {}
+        }
         runOnUi(() -> {
-            CallUi view = ui;
-            if (view != null) view.showIncoming(peerName);
+            CallUi v = ui;
+            if (v != null) v.showIncoming(peerName, videoEnabled);
         });
     }
 
     private void handleAccepted(Map<String, Object> data) {
         if (!Objects.equals(JsonUtil.getString(data, "callId"), callId)) return;
         remoteHost = JsonUtil.getString(data, "udpHost");
-        remotePort = JsonUtil.getInt(data, "udpPort", -1);
-        try {
-            audio.start(remoteHost, remotePort);
-        } catch (Exception e) {
-            resetAfterCall();
-            showError("Impossible de demarrer l'audio: " + friendly(e));
-            return;
-        }
-        runOnUi(() -> {
-            CallUi view = ui;
-            if (view != null) view.showActive(peerName, muted);
+        remoteAudioPort = firstInt(data, -1, "audioUdpPort", "udpPort");
+        remoteVideoPort = JsonUtil.getInt(data, "videoUdpPort", -1);
+        final boolean wantsVideo = JsonUtil.getBoolean(data, "video", videoEnabled);
+        final String host = remoteHost;
+        final int aPort = remoteAudioPort;
+        final int vPort = remoteVideoPort;
+        final String expectedCallId = callId;
+        // Start media off the TCP reader thread (camera/audio open can block).
+        CompletableFuture.runAsync(() -> {
+            try {
+                startMedia(host, aPort, vPort, wantsVideo);
+                if (!Objects.equals(expectedCallId, callId)) {
+                    audio.stop();
+                    video.stop();
+                    return;
+                }
+            } catch (Exception e) {
+                if (Objects.equals(expectedCallId, callId)) {
+                    resetAfterCall();
+                    showError("Impossible de demarrer l'appel: " + friendly(e));
+                }
+                return;
+            }
+            runOnUi(() -> {
+                CallUi v = ui;
+                if (v != null && Objects.equals(expectedCallId, callId)) {
+                    v.showActive(peerName, wantsVideo, muted, cameraEnabled);
+                }
+            });
         });
     }
 
@@ -252,7 +334,38 @@ public final class CallManager {
         showError("Appel terminé");
     }
 
+    private void startMedia(String host, int audioPort, int videoPort, boolean wantsVideo) throws Exception {
+        if (host == null || host.isBlank()) throw new IllegalArgumentException("Adresse distante manquante");
+        audio.start(host, audioPort);
+        if (wantsVideo) {
+            if (videoPort < 1 || videoPort > 65535) {
+                throw new IllegalArgumentException("Port video distant invalide");
+            }
+            video.start(host, videoPort);
+            video.setCameraEnabled(cameraEnabled);
+        }
+    }
+
+    private void onLocalVideoFrame(Image image) {
+        runOnUi(() -> {
+            CallUi v = ui;
+            if (v != null) v.showLocalVideo(image);
+        });
+    }
+
+    private void onRemoteVideoFrame(Image image) {
+        runOnUi(() -> {
+            CallUi v = ui;
+            if (v != null) v.showRemoteVideo(image);
+        });
+    }
+
     private void onAudioFailure(String message) {
+        showError(message);
+        end();
+    }
+
+    private void onVideoFailure(String message) {
         showError(message);
         end();
     }
@@ -261,25 +374,29 @@ public final class CallManager {
 
     private void resetAfterCall() {
         audio.stop();
+        video.stop();
         callId = null;
         peerId = -1;
         peerPhone = null;
         peerName = "";
         remoteHost = null;
-        remotePort = -1;
+        remoteAudioPort = -1;
+        remoteVideoPort = -1;
         outgoing = false;
         muted = false;
+        videoEnabled = false;
+        cameraEnabled = true;
         cancelRequested.set(false);
         runOnUi(() -> {
-            CallUi view = ui;
-            if (view != null) view.hide();
+            CallUi v = ui;
+            if (v != null) v.hide();
         });
     }
 
     private void showError(String message) {
         runOnUi(() -> {
-            CallUi view = ui;
-            if (view != null) view.showError(message);
+            CallUi v = ui;
+            if (v != null) v.showError(message);
             else System.err.println("[CALL] " + message);
         });
     }
@@ -291,6 +408,17 @@ public final class CallManager {
 
     @SuppressWarnings("unchecked")
     private static Map<String, Object> castMap(Object o) { return (Map<String, Object>) o; }
+
+    private static int firstInt(Map<String, Object> data, int def, String... keys) {
+        for (String key : keys) {
+            if (data.containsKey(key) && data.get(key) != null) {
+                Object v = data.get(key);
+                if (v instanceof Number) return ((Number) v).intValue();
+                try { return Integer.parseInt(String.valueOf(v)); } catch (Exception ignored) {}
+            }
+        }
+        return def;
+    }
 
     private static String friendly(Throwable e) {
         Throwable t = e;

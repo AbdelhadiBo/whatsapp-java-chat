@@ -46,6 +46,7 @@ public final class AudioCallManager {
     private Thread playbackThread;
     private volatile boolean running;
     private volatile boolean muted;
+    private final Object micLock = new Object();
 
     public AudioCallManager(Consumer<String> errorHandler) {
         this.errorHandler = errorHandler;
@@ -110,9 +111,7 @@ public final class AudioCallManager {
             throw new LineUnavailableException("Haut-parleur non disponible");
         }
 
-        microphone = (TargetDataLine) AudioSystem.getLine(micInfo);
-        microphone.open(FORMAT, FRAME_BYTES * 8);
-        microphone.start();
+        microphone = openMicrophone(micInfo);
 
         speaker = (SourceDataLine) AudioSystem.getLine(speakerInfo);
         speaker.open(FORMAT, FRAME_BYTES * 8);
@@ -127,20 +126,73 @@ public final class AudioCallManager {
         playbackThread.start();
     }
 
+    private TargetDataLine openMicrophone(DataLine.Info micInfo) throws LineUnavailableException {
+        TargetDataLine line = (TargetDataLine) AudioSystem.getLine(micInfo);
+        line.open(FORMAT, FRAME_BYTES * 8);
+        line.start();
+        return line;
+    }
+
     private void captureLoop() {
         byte[] buffer = new byte[FRAME_BYTES];
+        final DataLine.Info micInfo = new DataLine.Info(TargetDataLine.class, FORMAT);
         while (running) {
             int read = -1;
+            TargetDataLine mic;
+            synchronized (micLock) { mic = microphone; }
+
+            // When muted, fully stop/close the mic capture line (no outgoing audio packets).
+            if (muted) {
+                if (mic != null) {
+                    closeQuietly(mic);
+                    synchronized (micLock) {
+                        if (microphone == mic) microphone = null;
+                    }
+                }
+                sleepQuietly(40);
+                continue;
+            }
+
+            // Resume capture when unmuted (without restarting the call).
+            if (mic == null) {
+                try {
+                    TargetDataLine reopened = openMicrophone(micInfo);
+                    synchronized (micLock) {
+                        // Another thread may have stopped the call; close if no longer running.
+                        if (!running) {
+                            closeQuietly(reopened);
+                            break;
+                        }
+                        microphone = reopened;
+                        mic = reopened;
+                    }
+                } catch (Exception e) {
+                    if (running) report("Microphone indisponible: " + e.getMessage());
+                    break;
+                }
+            }
+
             try {
-                if (microphone != null) read = microphone.read(buffer, 0, buffer.length);
+                read = mic.read(buffer, 0, buffer.length);
             } catch (RuntimeException e) {
-                if (running) report("Erreur de capture micro: " + e.getMessage());
+                if (!running) break;
+                TargetDataLine current;
+                synchronized (micLock) { current = microphone; }
+                // Expected when muting/stopping closes the line while read() is blocking.
+                if (muted || current != mic) {
+                    continue;
+                }
+                report("Erreur de capture micro: " + e.getMessage());
                 break;
             }
             if (read <= 0) continue;
-            if (muted) continue; // mute = do not transmit; reception keeps working
+            if (muted) continue; // safety: do not transmit if muted mid-loop
             try {
-                socket.send(new DatagramPacket(buffer, read, remoteAddress, remotePort));
+                DatagramSocket s = socket;
+                InetAddress addr = remoteAddress;
+                int port = remotePort;
+                if (s == null || s.isClosed() || addr == null || port <= 0) continue;
+                s.send(new DatagramPacket(buffer, read, addr, port));
             } catch (IOException e) {
                 if (running) report("Envoi audio impossible: " + e.getMessage());
                 break;
@@ -169,16 +221,35 @@ public final class AudioCallManager {
         }
     }
 
-    public void setMuted(boolean muted) { this.muted = muted; }
+    /**
+     * Mute/unmute the microphone.
+     * Muted => capture line is stopped/closed and no audio packets are sent.
+     * Unmuted => capture line is reopened by the capture loop (call keeps running).
+     */
+    public void setMuted(boolean muted) {
+        this.muted = muted;
+        if (muted) {
+            TargetDataLine mic;
+            synchronized (micLock) {
+                mic = microphone;
+                microphone = null;
+            }
+            closeQuietly(mic);
+        }
+    }
     public boolean isMuted() { return muted; }
     public boolean isRunning() { return running; }
 
     /** Stops both directions and releases the UDP port. */
     public void stop() {
         running = false;
-        closeQuietly(microphone);
+        TargetDataLine mic;
+        synchronized (micLock) {
+            mic = microphone;
+            microphone = null;
+        }
+        closeQuietly(mic);
         closeQuietly(speaker);
-        microphone = null;
         speaker = null;
         DatagramSocket s = socket;
         socket = null;
@@ -200,6 +271,10 @@ public final class AudioCallManager {
     private void joinQuietly(Thread thread) {
         if (thread == null) return;
         try { thread.join(1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    }
+
+    private static void sleepQuietly(long ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
     }
 
     private void report(String message) {

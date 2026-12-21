@@ -31,7 +31,8 @@ public class ChatView extends BorderPane {
     private final ScrollPane messagesScroll = new ScrollPane(messagesBox);
     private final TextField messageField = new TextField();
     private final Button sendButton = new Button("Send");
-    private final Button callButton = new Button("Call");
+    private final Button callButton = new Button("Audio");
+    private final Button videoCallButton = new Button("Video");
     private final VBox chatPane = new VBox();
 
     private List<Map<String, Object>> allConversations = new ArrayList<>();
@@ -102,11 +103,16 @@ public class ChatView extends BorderPane {
         HBox.setHgrow(headerSpacer, Priority.ALWAYS);
 
         callButton.setStyle(AppTheme.buttonSecondary());
-        callButton.setMinWidth(80);
+        callButton.setMinWidth(74);
         callButton.setDisable(true);
         callButton.setOnAction(e -> startAudioCall());
 
-        HBox header = new HBox(10, titleBox, headerSpacer, callButton);
+        videoCallButton.setStyle(AppTheme.buttonPrimary());
+        videoCallButton.setMinWidth(74);
+        videoCallButton.setDisable(true);
+        videoCallButton.setOnAction(e -> startVideoCall());
+
+        HBox header = new HBox(10, titleBox, headerSpacer, callButton, videoCallButton);
         header.setAlignment(Pos.CENTER_LEFT);
         header.setPadding(new Insets(14, 16, 14, 16));
         header.setStyle("-fx-background-color: #F7F8FA; -fx-background-radius: 12 12 0 0; -fx-border-color: " + AppTheme.BORDER + "; -fx-border-width: 0 0 1 0;");
@@ -340,7 +346,9 @@ public class ChatView extends BorderPane {
         activePeerPhone = group ? "" : UiUtil.safe(JsonUtil.getString(peer, "numeroTel"));
         String peerPseudo = JsonUtil.getString(peer, "pseudo");
         activePeerName = (peerPseudo == null || peerPseudo.isBlank()) ? activeConversationTitle : peerPseudo;
-        callButton.setDisable(group || (activePeerId <= 0 && activePeerPhone.isBlank()));
+        boolean canCall = !group && (activePeerId > 0 || !activePeerPhone.isBlank());
+        callButton.setDisable(!canCall);
+        videoCallButton.setDisable(!canCall);
 
         if (group) {
             chatSubtitle.setText("Group conversation");
@@ -462,7 +470,12 @@ public class ChatView extends BorderPane {
 
     private void startAudioCall() {
         if (activeConversationId <= 0) return;
-        CallManager.get().startCall(activePeerId, activePeerPhone, activePeerName);
+        CallManager.get().startAudioCall(activePeerId, activePeerPhone, activePeerName);
+    }
+
+    private void startVideoCall() {
+        if (activeConversationId <= 0) return;
+        CallManager.get().startVideoCall(activePeerId, activePeerPhone, activePeerName);
     }
 
     private String conversationTitle(Map<String, Object> c) {

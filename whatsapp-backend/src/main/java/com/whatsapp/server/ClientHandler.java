@@ -169,13 +169,11 @@ public class ClientHandler implements Runnable {
 
     private void handleCreateGroup(Map<String, Object> req) throws Exception {
         requireAuth("create_group");
-        // Accept member IDs and/or phone numbers; resolve phone numbers to real UTILISATEUR ids.
         List<Integer> members = toIntList(req.get("members"));
         List<Integer> memberPhonesResolved = resolveUserIdsFromPhones(req.get("memberPhones"));
         for (Integer id : memberPhonesResolved) {
             if (id != null && !members.contains(id)) members.add(id);
         }
-        // Also accept a single numeroTel/idUser as convenience (optional).
         int singleId = intFrom(req, -1, "idUser", "memberId", "idUserContact");
         if (singleId > 0 && !members.contains(singleId)) members.add(singleId);
         String singlePhone = str(req.get("numeroTel"));
@@ -211,7 +209,6 @@ public class ClientHandler implements Runnable {
         requireAuth("add_group_member");
         int idConv = intFrom(req, -1, "idConversation", "idConv");
         int memberId = intFrom(req, -1, "idUser", "memberId", "idUserContact");
-        // Allow selecting by phone number/contact: resolve id_user from DB automatically.
         if (memberId <= 0) {
             String phone = str(req.get("numeroTel"));
             if (phone == null) phone = str(req.get("phone"));
@@ -346,8 +343,7 @@ public class ClientHandler implements Runnable {
     }
 
     // ------------------------------------------------------------------
-    // Audio calls. Signaling stays on this TCP connection; audio itself is
-    // sent directly between the two clients over UDP.
+    // Audio/video calls. Signaling stays on TCP; media goes over UDP.
     // ------------------------------------------------------------------
 
     private void handleCallStart(Map<String, Object> req) throws Exception {
@@ -359,10 +355,12 @@ public class ClientHandler implements Runnable {
         if (!server.isOnline(calleeId)) {
             throw new IllegalArgumentException("L'utilisateur appele est hors ligne");
         }
+        boolean video = bool(req, "video", "withVideo");
         String host = udpHost(req);
-        int port = udpPort(req);
+        int audioPort = udpPort(req, "udpPort", "audioUdpPort", "port");
+        int videoPort = video ? udpPort(req, "videoUdpPort", "udpVideoPort") : -1;
 
-        CallRegistry.CallInfo call = server.calls().start(userId, calleeId, host, port);
+        CallRegistry.CallInfo call = server.calls().start(userId, calleeId, video, host, audioPort, videoPort);
 
         Utilisateur caller = server.auth().getById(userId);
         Utilisateur callee = server.auth().getById(calleeId);
@@ -374,34 +372,47 @@ public class ClientHandler implements Runnable {
         ack.put("callerPseudo", caller == null ? pseudo : caller.getPseudo());
         ack.put("calleePseudo", callee == null ? null : callee.getPseudo());
         ack.put("state", "ringing");
+        ack.put("video", video);
         sendRaw(ChatServer.ok("call_start", ack));
 
         Map<String, Object> incoming = new LinkedHashMap<>();
         incoming.put("callId", call.getCallId());
         incoming.put("callerId", userId);
         incoming.put("callerPseudo", caller == null ? pseudo : caller.getPseudo());
+        incoming.put("video", video);
         incoming.put("udpHost", host);
-        incoming.put("udpPort", port);
+        incoming.put("udpPort", audioPort);       // audio (backward compat)
+        incoming.put("audioUdpPort", audioPort);
+        if (video) incoming.put("videoUdpPort", videoPort);
         server.sendToUser(calleeId, eventPayload("call_incoming", incoming));
     }
 
     private void handleCallAccept(Map<String, Object> req) throws Exception {
         requireAuth("call_accept");
         String callId = requiredCallId(req);
-        CallRegistry.CallInfo call = server.calls().accept(callId, userId, udpHost(req), udpPort(req));
+        CallRegistry.CallInfo existing = server.calls().get(callId);
+        if (existing == null) throw new IllegalArgumentException("Appel introuvable: " + callId);
+        String host = udpHost(req);
+        int audioPort = udpPort(req, "udpPort", "audioUdpPort", "port");
+        int videoPort = existing.isVideo() ? udpPort(req, "videoUdpPort", "udpVideoPort") : -1;
+        CallRegistry.CallInfo call = server.calls().accept(callId, userId, host, audioPort, videoPort);
 
         Map<String, Object> ack = new LinkedHashMap<>();
         ack.put("callId", callId);
         ack.put("callerId", call.getCallerId());
         ack.put("calleeId", call.getCalleeId());
         ack.put("state", "active");
+        ack.put("video", call.isVideo());
         sendRaw(ChatServer.ok("call_accept", ack));
 
         Map<String, Object> accepted = new LinkedHashMap<>();
         accepted.put("callId", callId);
         accepted.put("calleeId", userId);
+        accepted.put("video", call.isVideo());
         accepted.put("udpHost", call.getCalleeHost());
-        accepted.put("udpPort", call.getCalleePort());
+        accepted.put("udpPort", call.getCalleeAudioPort());
+        accepted.put("audioUdpPort", call.getCalleeAudioPort());
+        if (call.isVideo()) accepted.put("videoUdpPort", call.getCalleeVideoPort());
         server.sendToUser(call.getCallerId(), eventPayload("call_accepted", accepted));
     }
 
@@ -410,11 +421,12 @@ public class ClientHandler implements Runnable {
         String callId = requiredCallId(req);
         CallRegistry.CallInfo call = server.calls().reject(callId, userId);
 
-        sendRaw(ChatServer.ok("call_reject", mapOf("callId", callId, "state", "rejected")));
+        sendRaw(ChatServer.ok("call_reject", mapOf("callId", callId, "state", "rejected", "video", call.isVideo())));
 
         Map<String, Object> rejected = new LinkedHashMap<>();
         rejected.put("callId", callId);
         rejected.put("calleeId", userId);
+        rejected.put("video", call.isVideo());
         server.sendToUser(call.getCallerId(), eventPayload("call_rejected", rejected));
     }
 
@@ -423,12 +435,13 @@ public class ClientHandler implements Runnable {
         String callId = requiredCallId(req);
         CallRegistry.CallInfo call = server.calls().end(callId, userId);
 
-        sendRaw(ChatServer.ok("call_end", mapOf("callId", callId, "state", "ended")));
+        sendRaw(ChatServer.ok("call_end", mapOf("callId", callId, "state", "ended", "video", call.isVideo())));
 
         Map<String, Object> ended = new LinkedHashMap<>();
         ended.put("callId", callId);
         ended.put("byUserId", userId);
         ended.put("reason", "ended");
+        ended.put("video", call.isVideo());
         server.sendToUser(call.otherParty(userId), eventPayload("call_ended", ended));
     }
 
@@ -464,8 +477,8 @@ public class ClientHandler implements Runnable {
         return host;
     }
 
-    private int udpPort(Map<String, Object> req) {
-        int port = intFrom(req, -1, "udpPort", "port");
+    private int udpPort(Map<String, Object> req, String... keys) {
+        int port = intFrom(req, -1, keys);
         if (port < 1 || port > 65535) {
             throw new IllegalArgumentException("Port UDP invalide");
         }
@@ -530,6 +543,15 @@ public class ClientHandler implements Runnable {
     }
 
     private static String str(Object o) { return o == null ? null : String.valueOf(o); }
+    private static boolean bool(Map<String, Object> req, String... keys) {
+        for (String k : keys) {
+            if (!req.containsKey(k) || req.get(k) == null) continue;
+            Object v = req.get(k);
+            if (v instanceof Boolean) return (Boolean) v;
+            return Boolean.parseBoolean(String.valueOf(v));
+        }
+        return false;
+    }
     private static int toInt(Object o, int def) {
         if (o instanceof Number) return ((Number) o).intValue();
         try { return o == null ? def : Integer.parseInt(String.valueOf(o)); } catch (Exception e) { return def; }
